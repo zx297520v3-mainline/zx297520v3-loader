@@ -1,10 +1,7 @@
 use clap::Parser;
-use nusb::io::{EndpointRead, EndpointWrite};
-use nusb::transfer::{Bulk, In, Out};
-use nusb::{DeviceInfo, MaybeFuture, list_devices};
-use simpleport::{SimpleRead, SimpleWrite};
+use serialport::{SerialPort, SerialPortType};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::Duration;
@@ -12,9 +9,6 @@ use zerocopy::IntoBytes;
 use zx297520v3_loader::STAGE1_BASE;
 use zx297520v3_loader::err::{Error, Result};
 use zx297520v3_loader::header::Header;
-
-type EpIn = EndpointRead<Bulk>;
-type EpOut = EndpointWrite<Bulk>;
 
 const STAGE2_BASE: u32 = 0x27ef0000;
 
@@ -31,6 +25,51 @@ const JUMP_ACCEPTED: u8 = 0xa8;
 const STAGE2_ACK: u8 = 0x5a;
 const STAGE2_DEVICE_ACK: u8 = 0xa7;
 
+const TARGET_VID: u16 = 0x19d2;
+const TARGET_PID: u16 = 0x0256;
+
+struct SerialIo {
+    port: Box<dyn SerialPort>,
+}
+
+impl SerialIo {
+    fn open(name: &str) -> Result<Self> {
+        let mut port = serialport::new(name, 115_200)
+            .timeout(Duration::from_millis(2000))
+            .open()?;
+
+        let _ = port.write_data_terminal_ready(true);
+        let _ = port.write_request_to_send(true);
+
+        Ok(Self { port })
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        let mut b = [0u8; 1];
+        self.port.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+
+    fn write_u8(&mut self, val: u8) -> Result<()> {
+        self.port.write_all(&[val])?;
+        Ok(())
+    }
+
+    fn write_u32_be(&mut self, val: u32) -> Result<()> {
+        self.port.write_all(&val.to_be_bytes())?;
+        Ok(())
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        self.port.write_all(buf)?;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.port.flush().map_err(|e| Error::Io(io::Error::from(e)))
+    }
+}
+
 #[derive(Parser)]
 struct Cli {
     /// Stage 1 (tloader or openloader) file
@@ -41,6 +80,10 @@ struct Cli {
     #[arg(short = '2', long)]
     stage2: PathBuf,
 
+    /// Explicit COM port name (e.g. COM5). If omitted, auto-detects Bootloader port
+    #[arg(short, long)]
+    port: Option<String>,
+
     /// Sync with stock tboot
     #[arg(short, long)]
     stock: bool,
@@ -50,48 +93,70 @@ struct Cli {
     exploit: bool,
 }
 
-fn get_dev() -> Result<Option<DeviceInfo>> {
-    Ok(list_devices().wait()?.find(|dev| dev.vendor_id() == 0x19d2 && dev.product_id() == 0x0256))
+fn find_bootloader_port(explicit_port: Option<&str>) -> Result<Option<String>> {
+    if let Some(p) = explicit_port {
+        return Ok(Some(p.to_string()));
+    }
+
+    let ports = serialport::available_ports()?;
+    let mut candidates = Vec::new();
+
+    for p in ports {
+        if let SerialPortType::UsbPort(info) = p.port_type
+            && info.vid == TARGET_VID
+            && info.pid == TARGET_PID
+        {
+            let desc = info.product.clone().unwrap_or_default().to_lowercase();
+            if desc.contains("bootloader") {
+                return Ok(Some(p.port_name));
+            }
+            if !desc.contains("log") {
+                candidates.push(p.port_name);
+            }
+        }
+    }
+
+    Ok(candidates.into_iter().next())
 }
 
-fn ack(r: &mut EpIn, w: &mut EpOut) -> Result<()> {
-    w.write_u8(ACK)?;
-    w.flush()?;
-    if r.read_u8()? == DEVICE_ACK { Ok(()) } else { Err(Error::InvalidAck) }
+fn ack(io: &mut SerialIo) -> Result<()> {
+    io.write_u8(ACK)?;
+    io.flush()?;
+    if io.read_u8()? == DEVICE_ACK { Ok(()) } else { Err(Error::InvalidAck) }
 }
 
-fn stage2_ack(r: &mut EpIn, w: &mut EpOut) -> Result<()> {
-    w.write_u8(STAGE2_ACK)?;
-    w.flush()?;
-    if r.read_u8()? == STAGE2_DEVICE_ACK { Ok(()) } else { Err(Error::InvalidAck) }
+fn stage2_ack(io: &mut SerialIo) -> Result<()> {
+    io.write_u8(STAGE2_ACK)?;
+    io.flush()?;
+    if io.read_u8()? == STAGE2_DEVICE_ACK { Ok(()) } else { Err(Error::InvalidAck) }
 }
 
-fn send_image(r: &mut EpIn, w: &mut EpOut, base: u32, data: &[u8], chunk_size: usize) -> Result<()> {
-    w.write_u8(SEND_IMAGE)?;
-    w.write_u32_be(base)?;
-    w.write_u32_be(data.len() as u32)?;
-    w.flush()?;
+fn send_image(io: &mut SerialIo, base: u32, data: &[u8], chunk_size: usize) -> Result<()> {
+    io.write_u8(SEND_IMAGE)?;
+    io.write_u32_be(base)?;
+    io.write_u32_be(data.len() as u32)?;
+    io.flush()?;
 
-    if r.read_u8()? != IMAGE_SETUP_ACCEPTED {
+    if io.read_u8()? != IMAGE_SETUP_ACCEPTED {
         return Err(Error::StageSetupNotAccepted);
     }
 
-    for i in data.chunks(chunk_size) {
-        w.write_all(i)?;
-        w.flush()?;
+    for chunk in data.chunks(chunk_size) {
+        io.write_all(chunk)?;
+        io.flush()?;
     }
 
-    if r.read_u8()? == IMAGE_ACCEPTED { Ok(()) } else { Err(Error::StageNotAccepted) }
+    if io.read_u8()? == IMAGE_ACCEPTED { Ok(()) } else { Err(Error::StageNotAccepted) }
 }
 
-fn jumpout(r: &mut EpIn, w: &mut EpOut, addr: u32) -> Result<()> {
-    w.write_u8(JUMP)?;
-    w.write_u32_be(addr)?;
-    w.flush()?;
-    if r.read_u8()? == JUMP_ACCEPTED { Ok(()) } else { Err(Error::JumpNotAccepted) }
+fn jumpout(io: &mut SerialIo, addr: u32) -> Result<()> {
+    io.write_u8(JUMP)?;
+    io.write_u32_be(addr)?;
+    io.flush()?;
+    if io.read_u8()? == JUMP_ACCEPTED { Ok(()) } else { Err(Error::JumpNotAccepted) }
 }
 
-fn joselito(r: &mut EpIn, w: &mut EpOut, addr: u32) -> Result<()> {
+fn joselito(io: &mut SerialIo, addr: u32) -> Result<()> {
     println!("Joselito run");
 
     let entry = addr.to_le_bytes();
@@ -103,7 +168,7 @@ fn joselito(r: &mut EpIn, w: &mut EpOut, addr: u32) -> Result<()> {
 
     /* pop {r4, pc} goes boom */
     println!("Set jump addr to {:#x}", addr);
-    send_image(r, w, 0x81FD0, &payload, 0x2000)?;
+    send_image(io, 0x81FD0, &payload, 0x2000)?;
     println!("Secure boot is disabled");
 
     Ok(())
@@ -112,21 +177,17 @@ fn joselito(r: &mut EpIn, w: &mut EpOut, addr: u32) -> Result<()> {
 fn entry() -> Result<()> {
     let cli = Cli::parse();
 
-    println!("Waiting for the device...");
-    let dev = loop {
-        match get_dev()? {
-            Some(dev) => break dev,
+    println!("Waiting for the Bootloader COM port...");
+    let port_name = loop {
+        match find_bootloader_port(cli.port.as_deref())? {
+            Some(name) => break name,
             None => sleep(Duration::from_millis(500)),
         }
     };
 
-    let dev = dev.open().wait()?;
-    let interface = dev.claim_interface(0).wait()?;
-    let mut reader = interface.endpoint::<Bulk, In>(0x81)?.reader(512);
-    let mut writer = interface.endpoint::<Bulk, Out>(0x01)?.writer(512);
-
-    println!("Device connected");
-    ack(&mut reader, &mut writer)?;
+    let mut io = SerialIo::open(&port_name)?;
+    println!("Connected to {port_name}");
+    ack(&mut io)?;
 
     let mut payload = fs::read(cli.stage1)?;
 
@@ -134,16 +195,14 @@ fn entry() -> Result<()> {
     match Header::try_read(&payload[..size]) {
         Ok(header) => {
             if cli.exploit {
-                // we don't want header here
-                joselito(&mut reader, &mut writer, header.entry | 1)?;
+                joselito(&mut io, header.entry | 1)?;
             } else {
                 println!("{header}");
-                // bootrom expects header
             }
         }
         Err(_) => {
             if cli.exploit {
-                joselito(&mut reader, &mut writer, STAGE1_BASE | 1)?;
+                joselito(&mut io, STAGE1_BASE | 1)?;
             } else {
                 let mut header = Header::default();
                 header.entry = STAGE1_BASE + size as u32 | 1;
@@ -167,19 +226,19 @@ fn entry() -> Result<()> {
     }
 
     println!("Uploading stage 1");
-    send_image(&mut reader, &mut writer, STAGE1_BASE, &payload, 0x2000)?;
+    send_image(&mut io, STAGE1_BASE, &payload, 0x2000)?;
 
     println!("Jumping to stage 1");
-    jumpout(&mut reader, &mut writer, STAGE1_BASE)?;
+    jumpout(&mut io, STAGE1_BASE)?;
 
-    ack(&mut reader, &mut writer)?;
+    ack(&mut io)?;
     println!("Uploading stage 2");
-    send_image(&mut reader, &mut writer, STAGE2_BASE, &fs::read(cli.stage2)?, 0x20000)?;
+    send_image(&mut io, STAGE2_BASE, &fs::read(cli.stage2)?, 0x20000)?;
     println!("Jumping to stage 2");
-    jumpout(&mut reader, &mut writer, STAGE2_BASE)?;
+    jumpout(&mut io, STAGE2_BASE)?;
 
     if cli.stock {
-        stage2_ack(&mut reader, &mut writer)?;
+        stage2_ack(&mut io)?;
         println!("Got loader sync");
     };
 

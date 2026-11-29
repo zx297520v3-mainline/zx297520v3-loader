@@ -10,11 +10,9 @@ pub enum Error {
     #[error("Device didn't accept jump data :(")]
     JumpNotAccepted,
 
-    // USB
-    #[error("{0}")]
-    NUsb(#[from] nusb::Error),
-
-    // IO
+    // Serial / IO
+    #[error("Serial port: {0}")]
+    Serial(#[from] serialport::Error),
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("Port: {0}")]
